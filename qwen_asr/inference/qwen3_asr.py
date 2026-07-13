@@ -13,11 +13,79 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import time as _time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Union
 
 import numpy as np
 import torch
+
+
+class _Profiler:
+    """Simple phase profiler that accumulates timings."""
+    def __init__(self):
+        self.records = []
+        self.counters = {}
+        self._start = None
+        self._phase = None
+
+    def _sync(self):
+        # Only synchronize when CUDA is actually present; on CPU-only this is a no-op.
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+
+    def start(self, phase: str):
+        if self._phase is not None:
+            self.stop()
+        self._phase = phase
+        self._sync()
+        self._start = _time.perf_counter()
+
+    def stop(self):
+        if self._phase is None:
+            return
+        self._sync()
+        elapsed = _time.perf_counter() - self._start
+        self.records.append((self._phase, elapsed))
+        self._phase = None
+
+    def note(self, key: str, value):
+        """Record a scalar counter for this run (e.g. token counts)."""
+        self.counters[key] = value
+
+    def report(self):
+        if self._phase is not None:
+            self.stop()
+        total = sum(t for _, t in self.records)
+        lines = []
+        lines.append("=" * 70)
+        lines.append(f"{'PHASE PROFILING REPORT':^70}")
+        lines.append("=" * 70)
+        lines.append(f"  {'Phase':<40} {'Time (s)':>10} {'%':>8}")
+        lines.append("-" * 70)
+        for phase, t in self.records:
+            pct = (t / total * 100) if total > 0 else 0
+            lines.append(f"  {phase:<40} {t:>10.4f} {pct:>7.1f}%")
+        lines.append("-" * 70)
+        lines.append(f"  {'TOTAL':<40} {total:>10.4f} {'100.0%':>8}")
+        if self.counters:
+            lines.append("-" * 70)
+            for k, v in self.counters.items():
+                lines.append(f"  {k:<40} {v:>10}")
+        lines.append("=" * 70)
+        text = "\n".join(lines)
+        # Flush so it shows up promptly even when stdout is block-buffered to a file.
+        print("\n" + text + "\n", flush=True)
+        return text, self.records, dict(self.counters), total
+
+    def reset(self):
+        self.records = []
+        self.counters = {}
+        self._start = None
+        self._phase = None
+
+
+_profiler = _Profiler()
 from qwen_asr.core.transformers_backend import (
     Qwen3ASRConfig,
     Qwen3ASRForConditionalGeneration,
@@ -203,9 +271,14 @@ class Qwen3ASRModel:
             Qwen3ASRModel
         """
 
+        _profiler.reset()
+        _profiler.start("model_load (AutoModel.from_pretrained)")
         model = AutoModel.from_pretrained(pretrained_model_name_or_path, **kwargs)
+        _profiler.stop()
 
+        _profiler.start("processor_load (AutoProcessor.from_pretrained)")
         processor = AutoProcessor.from_pretrained(pretrained_model_name_or_path, fix_mistral_regex=True)
+        _profiler.stop()
 
         forced_aligner_model = None
         if forced_aligner is not None:
@@ -266,9 +339,14 @@ class Qwen3ASRModel:
                 "vLLM is not available. Install with: pip install qwen-asr[vllm]"
             ) from e
 
+        _profiler.reset()
+        _profiler.start("vllm_engine_init (vLLM LLM())")
         llm = vLLM(model=model, **kwargs)
+        _profiler.stop()
 
+        _profiler.start("processor_load (Qwen3ASRProcessor.from_pretrained)")
         processor = Qwen3ASRProcessor.from_pretrained(model, fix_mistral_regex=True)
+        _profiler.stop()
         sampling_params = SamplingParams(**({"temperature": 0.0, "max_tokens": max_new_tokens}))
 
         forced_aligner_model = None
@@ -335,7 +413,13 @@ class Qwen3ASRModel:
         if return_time_stamps and self.forced_aligner is None:
             raise ValueError("return_time_stamps=True requires `forced_aligner` to be provided at initialization.")
 
+        # Fresh profiling records for this call (from_pretrained resets too, but that
+        # only covers the first request; without this, records accumulate forever).
+        _profiler.reset()
+
+        _profiler.start("audio_normalize (load + resample to 16kHz)")
         wavs = normalize_audios(audio)
+        _profiler.stop()
         n = len(wavs)
 
         ctxs = context if isinstance(context, list) else [context]
@@ -365,6 +449,7 @@ class Qwen3ASRModel:
 
         max_chunk_sec = MAX_FORCE_ALIGN_INPUT_SECONDS if return_time_stamps else MAX_ASR_INPUT_SECONDS
 
+        _profiler.start("audio_chunking (split long audio)")
         # chunk audios and record mapping
         chunks: List[AudioChunk] = []
         for i, wav in enumerate(wavs):
@@ -375,6 +460,7 @@ class Qwen3ASRModel:
             )
             for j, (cwav, offset_sec) in enumerate(parts):
                 chunks.append(AudioChunk(orig_index=i, chunk_index=j, wav=cwav, sr=SAMPLE_RATE, offset_sec=offset_sec))
+        _profiler.stop()
 
         # run ASR on chunks
         chunk_ctx: List[str] = [ctxs[c.orig_index] for c in chunks]
@@ -382,6 +468,7 @@ class Qwen3ASRModel:
         chunk_wavs: List[np.ndarray] = [c.wav for c in chunks]
         raw_outputs = self._infer_asr(chunk_ctx, chunk_wavs, chunk_lang)
 
+        _profiler.start("parse_output (extract language + text)")
         # parse outputs, prepare for optional alignment
         per_chunk_lang: List[str] = []
         per_chunk_text: List[str] = []
@@ -389,10 +476,12 @@ class Qwen3ASRModel:
             lang, txt = parse_asr_output(out, user_language=forced_lang)
             per_chunk_lang.append(lang)
             per_chunk_text.append(txt)
+        _profiler.stop()
 
         # forced alignment (optional)
         per_chunk_align: List[Optional[Any]] = [None] * len(chunks)
         if return_time_stamps:
+            _profiler.start("forced_alignment")
             to_align_audio = []
             to_align_text = []
             to_align_lang = []
@@ -422,7 +511,9 @@ class Qwen3ASRModel:
                 c = chunks[idx]
                 r = aligned_results[k]
                 per_chunk_align[idx] = self._offset_align_result(r, c.offset_sec)
+            _profiler.stop()
 
+        _profiler.start("merge_results (combine chunks)")
         # merge chunks back to original samples
         out_langs: List[List[str]] = [[] for _ in range(n)]
         out_texts: List[List[str]] = [[] for _ in range(n)]
@@ -442,7 +533,9 @@ class Qwen3ASRModel:
             if return_time_stamps:
                 merged_align = self._merge_align_results(out_aligns[i])
             results.append(ASRTranscription(language=merged_language, text=merged_text, time_stamps=merged_align))
+        _profiler.stop()
 
+        _profiler.report()
         return results
 
     def _build_messages(self, context: str, audio_payload: Any) -> List[Dict[str, Any]]:
@@ -495,7 +588,9 @@ class Qwen3ASRModel:
     ) -> List[str]:
         outs: List[str] = []
 
+        _profiler.start("prompt_build (apply chat template)")
         texts = [self._build_text_prompt(context=c, force_language=fl) for c, fl in zip(contexts, languages)]
+        _profiler.stop()
 
         batch_size = self.max_inference_batch_size
         if batch_size is None or batch_size < 0:
@@ -504,16 +599,29 @@ class Qwen3ASRModel:
         for i in range(0, len(texts), batch_size):
             sub_text = texts[i : i + batch_size]
             sub_wavs = wavs[i : i + batch_size]
+
+            _profiler.start(f"processor (tokenize + audio features) [batch {i//batch_size}]")
             inputs = self.processor(text=sub_text, audio=sub_wavs, return_tensors="pt", padding=True)
             inputs = inputs.to(self.model.device).to(self.model.dtype)
+            _profiler.stop()
 
+            _profiler.start(f"model.generate (inference) [batch {i//batch_size}]")
             text_ids = self.model.generate(**inputs, max_new_tokens=self.max_new_tokens)
+            _profiler.stop()
 
+            # Record token counts so decode latency can be read as ms/token.
+            in_len = int(inputs["input_ids"].shape[1])
+            gen_len = int(text_ids.sequences.shape[1] - in_len)
+            _profiler.note(f"input_tokens [batch {i//batch_size}]", in_len)
+            _profiler.note(f"generated_tokens [batch {i//batch_size}]", gen_len)
+
+            _profiler.start(f"batch_decode (tokens → text) [batch {i//batch_size}]")
             decoded = self.processor.batch_decode(
                 text_ids.sequences[:, inputs["input_ids"].shape[1]:],
                 skip_special_tokens=True,
                 clean_up_tokenization_spaces=False,
             )
+            _profiler.stop()
             outs.extend(list(decoded))
 
         return outs
@@ -524,16 +632,31 @@ class Qwen3ASRModel:
         wavs: List[np.ndarray],
         languages: List[Optional[str]],
     ) -> List[str]:
+        _profiler.start("prompt_build (apply chat template)")
         inputs: List[Dict[str, Any]] = []
         for c, w, fl in zip(contexts, wavs, languages):
             prompt = self._build_text_prompt(context=c, force_language=fl)
             inputs.append({"prompt": prompt, "multi_modal_data": {"audio": [w]}})
+        _profiler.stop()
 
         outs: List[str] = []
+        batch_idx = 0
         for batch in chunk_list(inputs, self.max_inference_batch_size):
+            _profiler.start(f"vllm.generate (inference) [batch {batch_idx}]")
             outputs = self.model.generate(batch, sampling_params=self.sampling_params, use_tqdm=False)
+            _profiler.stop()
             for o in outputs:
                 outs.append(o.outputs[0].text)
+            # Record token counts so decode latency can be read as ms/token,
+            # matching the transformers path.
+            try:
+                in_tok = sum(len(o.prompt_token_ids) for o in outputs)
+                gen_tok = sum(len(o.outputs[0].token_ids) for o in outputs)
+                _profiler.note(f"input_tokens [batch {batch_idx}]", in_tok)
+                _profiler.note(f"generated_tokens [batch {batch_idx}]", gen_tok)
+            except Exception:
+                pass
+            batch_idx += 1
         return outs
 
     def _offset_align_result(self, result: Any, offset_sec: float) -> Any:
